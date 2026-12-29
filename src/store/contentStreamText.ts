@@ -32,6 +32,17 @@ export interface TextBand {
   size: number;
 }
 
+// How a band's original text was drawn, so an edit can be redrawn with the
+// very same embedded font instead of a look-alike. `font` is the page
+// resource name exactly as written in the content stream (e.g. "/F1"), or
+// null if the line mixed fonts or used a text mode we don't reproduce.
+export interface BandFont {
+  font: string | null;
+  charSpacingPt: number; // Tc, in points at the drawn size
+  wordSpacingPt: number; // Tw, in points at the drawn size
+  hScale: number; // Tz / 100
+}
+
 type Matrix = [number, number, number, number, number, number];
 const IDENTITY: Matrix = [1, 0, 0, 1, 0, 0];
 
@@ -100,7 +111,12 @@ function concatBytes(parts: Uint8Array[]): Uint8Array {
 
 const ascii = (s: string) => Uint8Array.from(s, (ch) => ch.charCodeAt(0));
 
-export function removeTextInBands(doc: PDFDocument, page: PDFPage, bands: TextBand[]): boolean {
+export function removeTextInBands(
+  doc: PDFDocument,
+  page: PDFPage,
+  bands: TextBand[],
+  fontsOut?: (BandFont | undefined)[]
+): boolean {
   if (bands.length === 0) return true;
 
   const contents = page.node.Contents();
@@ -128,8 +144,14 @@ export function removeTextInBands(doc: PDFDocument, page: PDFPage, bands: TextBa
   let tm: Matrix = IDENTITY;
   let tlm: Matrix = IDENTITY;
   let fontSize = 0;
+  let fontName: string | null = null;
   let leading = 0;
   let rise = 0;
+  let charSpacing = 0;
+  let wordSpacing = 0;
+  let hScale = 1;
+  let renderMode = 0;
+  const bandFonts: (BandFont | undefined)[] = bands.map(() => undefined);
   let removedNeedsReposition = false; // a dropped Tj/TJ must be followed by a re-position
   let positionUnknown = false; // a kept Tj/TJ advanced the cursor by an amount we don't track
   const hitBands = new Set<number>();
@@ -284,6 +306,24 @@ export function removeTextInBands(doc: PDFDocument, page: PDFPage, bands: TextBa
         const v = nums(1);
         if (!v) return false;
         fontSize = v[0];
+        const nameOp = operands[operands.length - 2];
+        fontName = null;
+        if (nameOp && src[nameOp.start] === 0x2f) {
+          fontName = '';
+          for (let k = nameOp.start; k < nameOp.end; k++) fontName += String.fromCharCode(src[k]);
+        }
+        break;
+      }
+      case 'Tc':
+      case 'Tw':
+      case 'Tz':
+      case 'Tr': {
+        const v = nums(1);
+        if (!v) return false;
+        if (word === 'Tc') charSpacing = v[0];
+        else if (word === 'Tw') wordSpacing = v[0];
+        else if (word === 'Tz') hScale = v[0] / 100;
+        else renderMode = v[0];
         break;
       }
       case 'TL': {
@@ -343,6 +383,20 @@ export function removeTextInBands(doc: PDFDocument, page: PDFPage, bands: TextBa
         }
 
         hitBands.add(bandIdx);
+        {
+          // Tc/Tw are in unscaled text units: convert to points at this size
+          const toPt = fontSize ? size / Math.abs(fontSize) : 0;
+          const usable = renderMode === 0 && fontName !== null;
+          const seen = bandFonts[bandIdx];
+          const current: BandFont = {
+            font: usable ? fontName : null,
+            charSpacingPt: charSpacing * toPt,
+            wordSpacingPt: wordSpacing * toPt,
+            hScale,
+          };
+          if (!seen) bandFonts[bandIdx] = current;
+          else if (seen.font !== current.font) seen.font = null; // mixed fonts on one line
+        }
         if (word === 'Tj' || word === 'TJ') {
           replaceSpan(opStart, opEnd, '');
           removedNeedsReposition = true;
@@ -378,6 +432,7 @@ export function removeTextInBands(doc: PDFDocument, page: PDFPage, bands: TextBa
   }
 
   if (hitBands.size !== bands.length) return false;
+  if (fontsOut) bandFonts.forEach((f, k) => (fontsOut[k] = f));
 
   out.push(src.subarray(copiedUpTo));
   // Wrap in q/Q so any graphics state the original content leaves behind

@@ -211,7 +211,7 @@ export default function BackstageView({
                 <Save size={16} className="text-accent" />
                 <div>
                   <div className="font-medium">Save</div>
-                  <div className="text-xs text-muted">Download this document as-is</div>
+                  <div className="text-xs text-muted">Save over the original file, where it was opened from (Ctrl+S)</div>
                 </div>
               </button>
               <button
@@ -222,7 +222,7 @@ export default function BackstageView({
                 <Download size={16} className="text-accent" />
                 <div>
                   <div className="font-medium">Save As…</div>
-                  <div className="text-xs text-muted">Rename before downloading</div>
+                  <div className="text-xs text-muted">Choose a new name or folder (Ctrl+Shift+S)</div>
                 </div>
               </button>
             </div>
@@ -240,7 +240,7 @@ export default function BackstageView({
               <Printer size={16} /> Print…
             </button>
             <p className="mt-3 max-w-sm text-xs text-muted">
-              Opens the document in a new tab and triggers your browser's native print dialog.
+              Prints the document as it looks now, including your unsaved edits. Choose the printer, pages and copies in the print dialog.
             </p>
           </div>
         )}

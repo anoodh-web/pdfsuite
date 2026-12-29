@@ -3,13 +3,13 @@ import { Home, FolderOpen, LayoutGrid, Share2, Star } from 'lucide-react';
 import { useDocumentStore } from '../store/useDocumentStore';
 
 export default function BottomDock() {
-  const { createBlankDocument, openFile, setActiveRibbonTab, toggleRightPanel } =
+  const { createBlankDocument, openFile, openWithDialog, setActiveRibbonTab, toggleRightPanel } =
     useDocumentStore();
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const items = [
     { icon: Home, label: 'New', onClick: () => createBlankDocument() },
-    { icon: FolderOpen, label: 'Open', onClick: () => fileInputRef.current?.click() },
+    { icon: FolderOpen, label: 'Open', onClick: () => void openWithDialog().then((handled) => handled || fileInputRef.current?.click()) },
     { icon: LayoutGrid, label: 'Organize Pages', onClick: () => setActiveRibbonTab('Page Layout') },
     { icon: Share2, label: 'Share', onClick: () => setActiveRibbonTab('Share') },
     { icon: Star, label: 'Tools', onClick: () => toggleRightPanel() },

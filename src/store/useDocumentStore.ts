@@ -22,7 +22,22 @@ import {
 import JSZip from 'jszip';
 import mammoth from 'mammoth';
 import { createWorker } from 'tesseract.js';
-import { removeTextInBands, isInTextBand, type TextBand } from './contentStreamText';
+import { removeTextInBands, isInTextBand, type TextBand, type BandFont } from './contentStreamText';
+import { loadOriginalFont, type OriginalFont } from './originalFont';
+import {
+  isDesktop,
+  readPdfAtPath,
+  writePdf,
+  fileInfo,
+  pickPdfsToOpen,
+  pickSavePath,
+  askYesNo,
+  fileNameOf,
+  folderOf,
+  saveFailureMessage,
+  SaveFailure,
+} from './desktopFiles';
+import { printPdfProxy } from './printPdf';
 import { FONT_FAMILY_CSS } from '../components/FontFamilyDropdown';
 import { compressPdfInPlace, type CompressStats } from './compressPdf';
 import { stripUnusedGlyphs } from './fontStrip';
@@ -265,6 +280,18 @@ interface TextLine {
   bold: boolean; // detected via the font's real base name (e.g. "Helvetica-Bold")
   italic: boolean; // detected the same way (e.g. "Helvetica-Italic")
   weight: number; // 400 regular, 500 medium, 600 semibold, 700 bold
+  cssFamily?: string; // the original typeface's own name, for an on-screen match
+}
+
+// "ABCDEF+SegoeUI-Semibold" -> "Segoe UI", "TimesNewRomanPS-ItalicMT" ->
+// "Times New Roman", "ArialMT" -> "Arial". Used to show an edited line in the
+// real typeface while typing, when that font is installed on this PC (the
+// saved file uses the PDF's own embedded copy either way).
+export function cssFamilyFromBaseName(baseName: string): string | undefined {
+  const core = baseName.replace(/^[A-Z]{6}\+/, '').split(/[-,]/)[0].replace(/(PSMT|PS|MT)$/, '');
+  if (!core || /^(Helvetica|Times|Courier|Symbol|ZapfDingbats)$/i.test(core)) return undefined;
+  const spaced = core.replace(/([a-z])([A-Z])/g, '$1 $2');
+  return spaced === core ? `"${core}"` : `"${spaced}", "${core}"`;
 }
 
 export type LineAlign = 'left' | 'center' | 'right';
@@ -295,6 +322,7 @@ export interface CachedLine {
   bold: boolean; // detected original weight is semibold or heavier
   italic: boolean; // detected original slant
   weight: number; // detected original weight: 400, 500, 600 or 700
+  cssFamily?: string; // see cssFamilyFromBaseName
   // which edge stays put when the text changes length — detected from the
   // neighbouring lines in the same column (see detectLineAlignments)
   align: LineAlign;
@@ -569,11 +597,14 @@ async function extractTextLines(page: Awaited<ReturnType<PDFDocumentProxy['getPa
   const italicFontNames = new Set<string>();
   // the exact weight, so a SemiBold heading isn't re-set in Bold
   const weightByFont = new Map<string, number>();
+  const cssFamilyByFont = new Map<string, string>();
   for (const fontName of Object.keys(styles)) {
     try {
       const fontObj = page.commonObjs.get(fontName) as { name?: string } | undefined;
       const baseName = (fontObj?.name ?? '').toLowerCase();
       baseNameByFont.set(fontName, baseName);
+      const css = cssFamilyFromBaseName(fontObj?.name ?? '');
+      if (css) cssFamilyByFont.set(fontName, css);
       if (/bold|black|heavy|semibold|extrabold/.test(baseName)) {
         boldFontNames.add(fontName);
       }
@@ -681,6 +712,7 @@ async function extractTextLines(page: Awaited<ReturnType<PDFDocumentProxy['getPa
     let sizeSum = 0;
     const colorCounts = new Map<string, number>();
     const familyCounts = new Map<TextFontFamily, number>();
+    const cssCounts = new Map<string, number>();
     let boldParts = 0;
     let italicParts = 0;
     const weightCounts = new Map<number, number>();
@@ -701,6 +733,8 @@ async function extractTextLines(page: Awaited<ReturnType<PDFDocumentProxy['getPa
       colorCounts.set(c, (colorCounts.get(c) ?? 0) + 1);
       const fam = mapFontCategory(part.fontName);
       familyCounts.set(fam, (familyCounts.get(fam) ?? 0) + 1);
+      const css = part.fontName ? cssFamilyByFont.get(part.fontName) : undefined;
+      if (css) cssCounts.set(css, (cssCounts.get(css) ?? 0) + part.str.length);
       if (part.fontName && boldFontNames.has(part.fontName)) boldParts++;
       if (part.fontName && italicFontNames.has(part.fontName)) italicParts++;
       const wt = (part.fontName && weightByFont.get(part.fontName)) || 400;
@@ -745,6 +779,7 @@ async function extractTextLines(page: Awaited<ReturnType<PDFDocumentProxy['getPa
       fontSize: sizeSum / line.parts.length,
       color,
       fontFamily,
+      cssFamily: [...cssCounts].sort((a, b) => b[1] - a[1])[0]?.[0],
     };
   });
 }
@@ -1015,6 +1050,9 @@ interface LineEditJob {
   underline: boolean;
   sizePt: number;
   align: LineAlign;
+  // the user picked a different typeface, weight or slant for this line;
+  // otherwise its original embedded font is kept whenever possible
+  restyled: boolean;
   // set once drawn — where the new text actually starts/ends
   drawnLeftPt?: number;
   drawnRightPt?: number;
@@ -1071,6 +1109,7 @@ function collectLineEditJobs(
       // height, which is what made edited lines come out a different size
       sizePt: o?.fontSize ?? line.fontSizePt,
       align: o?.align ?? line.align,
+      restyled: !!o?.fontFamily || o?.bold !== undefined || o?.italic !== undefined,
     });
   }
   return jobs;
@@ -1105,36 +1144,109 @@ async function bakeLineEditsAsVector(
 ): Promise<boolean> {
   const page = pdfDoc.getPage(pageIndex);
   if (page.getRotation().angle % 360 !== 0) return false;
-
-  const prepared: { job: LineEditJob; font: PDFFont; text: string; width: number }[] = [];
-  for (const job of jobs) {
-    const font = await embedTextFont(pdfDoc, job.family, job.bold, job.italic, fontCache, job.weight);
-    if (!font) return false;
-    const text = job.text.replace(/\t/g, '    ');
-    let width: number;
-    try {
-      width = font.widthOfTextAtSize(text, job.sizePt); // throws on characters the font can't encode
-    } catch {
-      return false;
-    }
-    prepared.push({ job, font, text, width });
-  }
-
   const pageWidthPts = page.getCropBox().width;
+
   // lines added by wrapping had no text in the original to remove
   const replaced = jobs.filter((j) => !j.line.synthetic);
-  if (replaced.length > 0 && !removeTextInBands(pdfDoc, page, bandsForJobs(replaced, pageWidthPts, false))) {
+  const bandFonts: (BandFont | undefined)[] = [];
+  if (replaced.length > 0 && !removeTextInBands(pdfDoc, page, bandsForJobs(replaced, pageWidthPts, false), bandFonts)) {
     return false;
   }
+  const bandFontOf = new Map<LineEditJob, BandFont | undefined>(replaced.map((j, i) => [j, bandFonts[i]]));
+  const originals = new Map<string, OriginalFont | null>();
 
-  for (const { job, font, text, width } of prepared) {
+  // A line is drawn as pieces: runs the original font can show, and runs
+  // of characters it doesn't contain (new letters typed into a subset font),
+  // which use our closest matching font — so typing one new character
+  // doesn't switch the whole line to a different typeface.
+  type Piece =
+    | { kind: 'original'; tj: string; width: number; band: BandFont }
+    | { kind: 'substitute'; text: string; width: number; font: PDFFont };
+  const prepared: { job: LineEditJob; text: string; width: number; pieces: Piece[] }[] = [];
+  // a wrapped-on line continues the line above it, in the same font
+  let previous: { band: BandFont; text: string } | null = null;
+
+  for (const job of jobs) {
+    const text = job.text.replace(/\t/g, '    ');
+    const source: { band: BandFont; text: string } | null = job.line.synthetic
+      ? previous
+      : bandFontOf.get(job)
+      ? { band: bandFontOf.get(job)!, text: job.line.text }
+      : null;
+    if (!job.line.synthetic) previous = source;
+
+    let original: OriginalFont | null = null;
+    let band: BandFont | null = null;
+    if (!job.restyled && source?.band.font) {
+      original = originals.get(source.band.font) ?? null;
+      if (!originals.has(source.band.font)) {
+        original = loadOriginalFont(pdfDoc, page, source.band.font);
+        originals.set(source.band.font, original);
+      }
+      const sizeRatio = job.sizePt / job.line.fontSizePt;
+      band = {
+        ...source.band,
+        charSpacingPt: source.band.charSpacingPt * sizeRatio,
+        wordSpacingPt: source.band.wordSpacingPt * sizeRatio,
+      };
+    }
+    const originalWidth = (run: { width: number; chars: number; spaces: number }) =>
+      ((run.width / 1000) * job.sizePt + run.chars * band!.charSpacingPt + run.spaces * band!.wordSpacingPt) *
+      band!.hScale;
+
+    // split into runs by which font can draw them
+    const runs: { text: string; original: boolean }[] = [];
+    for (const ch of text) {
+      const ok = !!original && original.encode(ch, source!.text) !== null;
+      const last = runs[runs.length - 1];
+      if (last && last.original === ok) last.text += ch;
+      else runs.push({ text: ch, original: ok });
+    }
+    // only worth it if the original font draws some real (non-space) text
+    const useOriginal = runs.some((r) => r.original && r.text.trim());
+
+    let substitute: PDFFont | null = null;
+    const pieces: Piece[] = [];
+    for (const r of useOriginal ? runs : [{ text, original: false }]) {
+      if (r.original) {
+        const run = original!.encode(r.text, source!.text)!;
+        pieces.push({ kind: 'original', tj: run.tj, width: originalWidth(run), band: band! });
+      } else {
+        substitute ??= await embedTextFont(pdfDoc, job.family, job.bold, job.italic, fontCache, job.weight);
+        if (!substitute) return false;
+        let width: number;
+        try {
+          width = substitute.widthOfTextAtSize(r.text, job.sizePt); // throws on characters it can't encode
+        } catch {
+          return false;
+        }
+        pieces.push({ kind: 'substitute', text: r.text, width, font: substitute });
+      }
+    }
+    prepared.push({ job, text, width: pieces.reduce((n, p) => n + p.width, 0), pieces });
+  }
+
+  const f = (n: number) => (Math.abs(n) < 1e-6 ? '0' : n.toFixed(4).replace(/\.?0+$/, ''));
+  for (const { job, text, width, pieces } of prepared) {
     const { baselinePt: y, color } = job.line;
     const x = alignedLeftPt(job, width, pageWidthPts);
     job.drawnLeftPt = x;
     job.drawnRightPt = x + width;
     if (!text.trim()) continue;
     const c = hexToRgb01(color || '#000000');
-    page.drawText(text, { x, y, size: job.sizePt, font, color: c });
+    let cursor = x;
+    for (const p of pieces) {
+      if (p.kind === 'original') {
+        const ops =
+          `q BT ${p.band.font} ${f(job.sizePt)} Tf ${f(c.red)} ${f(c.green)} ${f(c.blue)} rg 0 Tr ` +
+          `${f(p.band.charSpacingPt)} Tc ${f(p.band.wordSpacingPt)} Tw ${f(p.band.hScale * 100)} Tz 0 Ts ` +
+          `1 0 0 1 ${f(cursor)} ${f(y)} Tm ${p.tj} TJ ET Q\n`;
+        page.node.addContentStream(pdfDoc.context.register(pdfDoc.context.flateStream(ops)));
+      } else if (p.text.trim()) {
+        page.drawText(p.text, { x: cursor, y, size: job.sizePt, font: p.font, color: c });
+      }
+      cursor += p.width;
+    }
     if (job.underline) {
       page.drawLine({
         start: { x, y: y - job.sizePt * 0.1 },
@@ -1311,6 +1423,16 @@ export interface OpenDocument {
   proxy: PDFDocumentProxy;
   pageCount: number;
   wasEncrypted: boolean;
+  // Desktop app only: where the file was opened from (or last saved to), so
+  // Save writes back there, and its modified time then, to notice if someone
+  // else changed it in the meantime.
+  sourcePath?: string;
+  sourceModifiedMs?: number;
+}
+
+export interface FileSource {
+  path: string;
+  modifiedMs: number;
 }
 
 type AnnotationsByDoc = Record<string, Record<number, Annotation[]>>;
@@ -1365,7 +1487,7 @@ interface DocumentState {
   redoStack: HistoryEntry[];
   ocrText: Record<string, Record<number, OcrWord[]>>;
   ocrProgress: { active: boolean; label: string; pct: number } | null;
-  pendingEncryptedFile: { name: string; bytes: Uint8Array } | null;
+  pendingEncryptedFile: { name: string; bytes: Uint8Array; source?: FileSource } | null;
   passwordError: string | null;
   savedSignatures: SavedSignature[];
   theme: Theme;
@@ -1397,7 +1519,12 @@ interface DocumentState {
   activeEditLine: { docId: string; page: number; lineIndex: number } | null;
   setActiveEditLine: (line: { docId: string; page: number; lineIndex: number } | null) => void;
 
-  openFile: (file: File) => Promise<void>;
+  openFile: (file: File, source?: FileSource) => Promise<void>;
+  // Desktop: open a PDF by its path, remembering where it lives.
+  openFromPath: (path: string) => Promise<void>;
+  // Desktop: shows the Open dialog and opens what's picked. Returns false in
+  // the browser, where the caller uses its file input instead.
+  openWithDialog: () => Promise<boolean>;
   closeDocument: (id: string) => void;
   // documents with edits that haven't been saved yet (kept up to date by a
   // store subscription at the bottom of this file)
@@ -1555,6 +1682,8 @@ interface DocumentState {
     meta: { title: string; author: string; subject: string; keywords: string }
   ) => void;
   getPrintUrl: (docId: string) => Promise<string>;
+  // Prints the document as it looks now, edits included.
+  printDocument: (docId: string) => Promise<void>;
   getShareFile: (docId: string) => Promise<File>;
   createPdfFromImage: (file: File) => Promise<void>;
   createPdfFromImages: (files: File[]) => Promise<void>;
@@ -1639,6 +1768,66 @@ export function downloadBlob(data: Uint8Array | Blob, filename: string, action: 
   }
 }
 
+// Desktop: writes the document to `path` and makes that its home. Never falls
+// back to Downloads on its own: if the save can't happen, the user is told
+// why and can choose somewhere else.
+async function saveToPath(docId: string, path: string): Promise<boolean> {
+  const store = useDocumentStore.getState();
+  const doc = store.documents.find((d) => d.id === docId);
+  if (!doc) return false;
+  const name = fileNameOf(path);
+
+  // Someone else (or another program) changed the file since it was opened
+  // here — overwriting would silently throw their changes away.
+  if (doc.sourcePath === path && doc.sourceModifiedMs) {
+    const info = await fileInfo(path).catch(() => null);
+    if (info?.exists && info.modifiedMs !== doc.sourceModifiedMs) {
+      const overwrite = await askYesNo(
+        `“${name}” was changed by someone else (or another program) after you opened it.\n\nSaving now replaces their changes with yours.`,
+        'File changed since you opened it',
+        'Replace it',
+        'Save a copy instead'
+      );
+      if (!overwrite) return (await store.saveAsToLocation(docId)) === 'saved';
+    }
+  }
+
+  store.showToast(`Saving “${name}”…`, 'busy');
+  let modifiedMs: number;
+  try {
+    const bytes = await store.buildExportBytes(docId);
+    if (!bytes) {
+      store.dismissToast();
+      return false;
+    }
+    modifiedMs = await writePdf(path, bytes);
+  } catch (e) {
+    const failure = e instanceof SaveFailure ? e : new SaveFailure('other', e instanceof Error ? e.message : String(e));
+    const message = saveFailureMessage(failure, name);
+    store.showToast(message, 'error');
+    const elsewhere = await askYesNo(
+      `${message}\n\nYour changes are still here in PDF Suite. Save a copy somewhere else?`,
+      'Couldn’t save',
+      'Save a copy…',
+      'Not now'
+    );
+    if (elsewhere) {
+      const other = await pickSavePath(doc.sourcePath ?? doc.name);
+      if (other && other !== path) return saveToPath(docId, other);
+    }
+    return false;
+  }
+
+  useDocumentStore.setState((s) => ({
+    documents: s.documents.map((d) =>
+      d.id === docId ? { ...d, name, sourcePath: path, sourceModifiedMs: modifiedMs } : d
+    ),
+  }));
+  store.markSaved(docId);
+  store.showToast(`Saved — “${name}” in ${folderOf(path)}`);
+  return true;
+}
+
 export const useDocumentStore = create<DocumentState>((set, get) => ({
   documents: [],
   activeId: null,
@@ -1677,7 +1866,7 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
   closeRequest: null,
   activeEditLine: null,
 
-  openFile: async (file: File) => {
+  openFile: async (file: File, source?: FileSource) => {
     const buf = new Uint8Array(await file.arrayBuffer());
     let pdfLibDoc: PDFDocument;
     let wasEncrypted = false;
@@ -1702,7 +1891,7 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
         } catch {
           // empty password genuinely doesn't work — this one really
           // does need the user to enter something
-          set({ pendingEncryptedFile: { name: file.name, bytes: buf }, passwordError: null });
+          set({ pendingEncryptedFile: { name: file.name, bytes: buf, source }, passwordError: null });
           return;
         }
       } else {
@@ -1718,6 +1907,8 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
       proxy,
       pageCount: proxy.numPages,
       wasEncrypted,
+      sourcePath: source?.path,
+      sourceModifiedMs: source?.modifiedMs,
     };
     set((state) => ({
       documents: [...state.documents, doc],
@@ -1725,6 +1916,34 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
       currentPage: 1,
       annotations: { ...state.annotations, [doc.id]: {} },
     }));
+  },
+
+  openFromPath: async (path) => {
+    // already open? just switch to it rather than opening a second copy
+    const existing = get().documents.find((d) => d.sourcePath && d.sourcePath.toLowerCase() === path.toLowerCase());
+    if (existing) {
+      set({ activeId: existing.id, currentPage: 1 });
+      return;
+    }
+    try {
+      const { file, modifiedMs } = await readPdfAtPath(path);
+      await get().openFile(file, { path, modifiedMs });
+    } catch (e) {
+      const msg =
+        e instanceof SaveFailure && e.kind === 'locked'
+          ? `“${fileNameOf(path)}” is locked by another program.`
+          : e instanceof SaveFailure && e.kind === 'offline'
+          ? `“${fileNameOf(path)}” can’t be reached — the network drive may be disconnected.`
+          : `Couldn’t open “${fileNameOf(path)}”: ${e instanceof Error ? e.message : String(e)}`;
+      get().showToast(msg, 'error');
+    }
+  },
+
+  openWithDialog: async () => {
+    if (!isDesktop()) return false;
+    const paths = await pickPdfsToOpen();
+    for (const p of paths) await get().openFromPath(p);
+    return true;
   },
 
   unlockPendingFile: async (password: string) => {
@@ -1743,6 +1962,8 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
         proxy,
         pageCount: proxy.numPages,
         wasEncrypted: true,
+        sourcePath: pending.source?.path,
+        sourceModifiedMs: pending.source?.modifiedMs,
       };
       set((state) => ({
         documents: [...state.documents, doc],
@@ -2091,6 +2312,15 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
   // (embedding fonts, baking annotations) can take long enough to lose
   // that window if done first.
   saveAsToLocation: async (docId) => {
+    if (isDesktop()) {
+      const doc = get().documents.find((d) => d.id === docId);
+      if (!doc) return 'cancelled';
+      const name = doc.name.toLowerCase().endsWith('.pdf') ? doc.name : `${doc.name}.pdf`;
+      // start in the file's own folder, not Downloads
+      const path = await pickSavePath(doc.sourcePath ?? name);
+      if (!path) return 'cancelled';
+      return (await saveToPath(docId, path)) ? 'saved' : 'cancelled';
+    }
     const w = window as unknown as {
       showSaveFilePicker?: (opts: {
         suggestedName?: string;
@@ -2167,6 +2397,29 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
     const bytes = await doc.pdfLibDoc.save();
     const blob = new Blob([bytes as BlobPart], { type: 'application/pdf' });
     return URL.createObjectURL(blob);
+  },
+
+  printDocument: async (docId) => {
+    const doc = get().documents.find((d) => d.id === docId);
+    if (!doc) return;
+    get().showToast('Preparing to print…', 'busy');
+    let proxy: PDFDocumentProxy | null = null;
+    try {
+      const bytes = await get().buildExportBytes(docId);
+      if (!bytes) {
+        get().dismissToast();
+        return;
+      }
+      proxy = await bytesToProxy(bytes);
+      await printPdfProxy(proxy, doc.name, (done, total) => {
+        if (total > 3) get().showToast(`Preparing to print… page ${Math.min(done + 1, total)} of ${total}`, 'busy');
+      });
+      get().dismissToast();
+    } catch (e) {
+      get().showToast(`Couldn’t print: ${e instanceof Error ? e.message : String(e)}`, 'error');
+    } finally {
+      void proxy?.loadingTask.destroy();
+    }
   },
 
   getShareFile: async (docId) => {
@@ -2884,6 +3137,13 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
   exportDocument: async (docId) => {
     const doc = get().documents.find((d) => d.id === docId);
     if (!doc) return false;
+    if (isDesktop()) {
+      // Save goes back to where the file came from. A file that has no home
+      // yet (new, merged, converted, or opened in a way that hides its path)
+      // asks where to go, like any desktop app's first save.
+      if (!doc.sourcePath) return (await get().saveAsToLocation(docId)) === 'saved';
+      return saveToPath(docId, doc.sourcePath);
+    }
     get().showToast('Saving…', 'busy');
     try {
       const outBytes = await get().buildExportBytes(docId);
@@ -3918,6 +4178,7 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
           fontSizePt: l.fontSize,
           color: l.color,
           fontFamily: l.fontFamily,
+          cssFamily: l.cssFamily,
           bold: l.bold,
           italic: l.italic,
           weight: l.weight,

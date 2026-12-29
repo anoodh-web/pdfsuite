@@ -11,6 +11,7 @@ import Toast from './components/Toast';
 import UnsavedChangesPrompt from './components/UnsavedChangesPrompt';
 import OnboardingPrompt from './components/OnboardingPrompt';
 import FileAssociationHandler from './components/FileAssociationHandler';
+import KeyboardShortcuts from './components/KeyboardShortcuts';
 import { useDocumentStore } from './store/useDocumentStore';
 
 export default function App() {
@@ -43,6 +44,7 @@ export default function App() {
       <Toast />
       <UnsavedChangesPrompt />
       <FileAssociationHandler />
+      <KeyboardShortcuts />
       {!userProfile && !onboardingDismissed && (
         <OnboardingPrompt onDone={() => setOnboardingDismissed(true)} />
       )}

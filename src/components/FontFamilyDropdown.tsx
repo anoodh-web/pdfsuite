@@ -26,22 +26,35 @@ export const FONT_FAMILY_CSS: Record<TextFontFamily, string> = Object.fromEntrie
 
 interface Props {
   value: TextFontFamily;
-  onChange: (family: TextFontFamily) => void;
+  onChange: (family: TextFontFamily | undefined) => void;
+  // An existing line still in the PDF's own typeface: shown (and selected)
+  // by its real name instead of the nearest font we ship, so it's clear the
+  // font hasn't changed. Choosing it again undoes a font change.
+  original?: { label: string; css: string; selected: boolean };
 }
 
-export default function FontFamilyDropdown({ value, onChange }: Props) {
+const ORIGINAL = '__original__';
+
+export default function FontFamilyDropdown({ value, onChange, original }: Props) {
   const current = FAMILIES.find((f) => f.value === value) ?? FAMILIES[0];
   const standard = FAMILIES.filter((f) => f.group === 'Standard');
   const newOnes = FAMILIES.filter((f) => f.group === 'New');
 
   return (
     <select
-      value={value}
-      onChange={(e) => onChange(e.target.value as TextFontFamily)}
-      style={{ fontFamily: current.css }}
+      value={original?.selected ? ORIGINAL : value}
+      onChange={(e) => onChange(e.target.value === ORIGINAL ? undefined : (e.target.value as TextFontFamily))}
+      style={{ fontFamily: original?.selected ? original.css : current.css }}
       className="w-36 rounded border border-ink-500 bg-ink-800 px-1.5 py-1 text-xs text-paper focus:outline-none"
-      title="Font family"
+      title={original?.selected ? `${original.label} — the font already used in this PDF` : 'Font family'}
     >
+      {original && (
+        <optgroup label="In this PDF">
+          <option value={ORIGINAL} style={{ fontFamily: original.css }}>
+            {original.label} (original)
+          </option>
+        </optgroup>
+      )}
       <optgroup label="Standard">
         {standard.map((f) => (
           <option key={f.value} value={f.value} style={{ fontFamily: f.css }}>

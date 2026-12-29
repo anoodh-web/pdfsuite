@@ -1,61 +1,57 @@
 import { useEffect } from 'react';
 import { useDocumentStore } from '../store/useDocumentStore';
+import { isDesktop } from '../store/desktopFiles';
 
-// Only meaningful inside the installed desktop app — the browser version
-// has no file-association concept, and these Tauri APIs simply don't
-// exist there, so this component quietly does nothing rather than error.
-function isDesktop() {
-  return typeof window !== 'undefined' && !!(window as unknown as { isTauri?: boolean }).isTauri;
-}
-
-function filenameFromPath(path: string): string {
-  const parts = path.split(/[\\/]/);
-  return parts[parts.length - 1] || 'document.pdf';
-}
-
+// Desktop app only: opens PDFs handed to the app by Windows — double-click /
+// "Open with", or dragged onto the window — by their path, so Save can write
+// back to the same place (a network share, the Desktop...) instead of
+// Downloads. The browser version does nothing here.
 export default function FileAssociationHandler() {
-  const openFile = useDocumentStore((s) => s.openFile);
+  const openFromPath = useDocumentStore((s) => s.openFromPath);
 
   useEffect(() => {
     if (!isDesktop()) return;
-
-    const openFromPath = async (path: string) => {
-      try {
-        const { invoke } = await import('@tauri-apps/api/core');
-        const bytes = await invoke<number[]>('read_file_bytes', { path });
-        const file = new File([new Uint8Array(bytes)], filenameFromPath(path), {
-          type: 'application/pdf',
-        });
-        await openFile(file);
-      } catch (e) {
-        console.warn('Could not open file from Windows file association:', e);
-      }
-    };
-
-    let unlisten: (() => void) | undefined;
+    const unlisteners: (() => void)[] = [];
+    let disposed = false;
 
     (async () => {
-      // Case 1: the app was just launched by double-clicking a PDF (or
-      // "Open with" → PDF Suite Pro) — the path was captured on the Rust
-      // side before this frontend even mounted, so we ask for it now
-      // rather than relying on an event that could have fired too early.
+      // Case 1: the app was just launched by double-clicking a PDF — the
+      // path was captured on the Rust side before this frontend mounted, so
+      // ask for it now rather than relying on an event that may have fired
+      // too early.
       const { invoke } = await import('@tauri-apps/api/core');
       const pending = await invoke<string | null>('take_pending_file');
       if (pending) await openFromPath(pending);
 
-      // Case 2: the app was already running and the user opened another
-      // PDF via file association — Windows tries to launch a second
-      // instance, which the single-instance plugin intercepts and
-      // forwards to this already-running window as an event instead.
+      // Case 2: already running and another PDF was double-clicked — the
+      // single-instance plugin forwards it here.
       const { listen } = await import('@tauri-apps/api/event');
-      unlisten = await listen<string>('open-file', (event) => {
-        openFromPath(event.payload);
-      });
-    })();
+      const u1 = await listen<string>('open-file', (event) => void openFromPath(event.payload));
 
-    return () => unlisten?.();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+      // Case 3: PDFs dragged from Explorer onto the window. The desktop web
+      // view hands over real paths here (the page's own drop event never
+      // sees these files).
+      const { getCurrentWebview } = await import('@tauri-apps/api/webview');
+      const u2 = await getCurrentWebview().onDragDropEvent(async (event) => {
+        if (event.payload.type !== 'drop') return;
+        for (const p of event.payload.paths) {
+          if (p.toLowerCase().endsWith('.pdf')) await openFromPath(p);
+        }
+      });
+
+      if (disposed) {
+        u1();
+        u2();
+      } else {
+        unlisteners.push(u1, u2);
+      }
+    })().catch((e) => console.warn('File association setup failed:', e));
+
+    return () => {
+      disposed = true;
+      unlisteners.forEach((u) => u());
+    };
+  }, [openFromPath]);
 
   return null;
 }

@@ -59,6 +59,7 @@ import {
   Mail,
   Smartphone,
   SquareScissors,
+  Save,
 } from 'lucide-react';
 import { useDocumentStore, type CompressResult } from '../store/useDocumentStore';
 import DigitalSignatureModal from './DigitalSignatureModal';
@@ -146,6 +147,8 @@ export default function Ribbon() {
     extractPages,
     mergeAllOpenDocuments,
     exportDocument,
+    printDocument,
+    openWithDialog,
     exportToWord,
     exportToPng,
     compressDocument,
@@ -155,7 +158,6 @@ export default function Ribbon() {
     lineEdits,
     flattenForm,
     createBlankDocument,
-    getPrintUrl,
     getShareFile,
     requestCloseDocument,
     setActiveDocument,
@@ -241,15 +243,23 @@ export default function Ribbon() {
   const [showBackstage, setShowBackstage] = useState(false);
   const [shareStatus, setShareStatus] = useState<string | null>(null);
 
-  const handlePrint = async () => {
+  const handlePrint = () => {
+    if (doc) void printDocument(doc.id);
+  };
+
+  // Desktop: the native Open dialog, so the file's real location is known
+  // and Save can write back to it. Browser: the file input.
+  const handleOpen = () => {
+    void openWithDialog().then((handled) => handled || fileInputRef.current?.click());
+  };
+
+  const handleSaveAs = () => {
     if (!doc) return;
-    const url = await getPrintUrl(doc.id);
-    const win = window.open(url, '_blank');
-    if (win) {
-      win.addEventListener('load', () => {
-        win.print();
-      });
-    }
+    saveAsToLocation(doc.id).then((result) => {
+      // this browser has no real folder picker — fall back to the
+      // filename-only flow, which saves to the browser's Downloads
+      if (result === 'unsupported') setShowSaveAsModal(true);
+    });
   };
 
   const handleShare = async () => {
@@ -343,6 +353,14 @@ export default function Ribbon() {
         bold: activeLineOverride?.bold ?? activeLine.bold,
         italic: activeLineOverride?.italic ?? activeLine.italic,
         underline: activeLineOverride?.underline ?? false,
+        // the line's own embedded typeface, e.g. "Segoe UI"
+        original: activeLine.cssFamily
+          ? {
+              label: activeLine.cssFamily.split(',')[0].replace(/"/g, '').trim(),
+              css: activeLine.cssFamily,
+              selected: !activeLineOverride?.fontFamily,
+            }
+          : undefined,
       }
     : null;
 
@@ -581,9 +599,11 @@ export default function Ribbon() {
               <RibbonButton icon={SquareScissors} label="Snip" large active={activeTool === 'snip'} disabled={!doc} onClick={() => setActiveTool('snip')} />
             </RibbonGroup>
             <RibbonGroup title="Document">
-              <RibbonButton icon={FilePlus2} label="Open" large onClick={() => fileInputRef.current?.click()} />
+              <RibbonButton icon={FilePlus2} label="Open" large onClick={handleOpen} />
+              <RibbonButton icon={Save} label="Save" large disabled={!doc} onClick={() => doc && exportDocument(doc.id)} />
+              <RibbonButton icon={Download} label="Save As" large disabled={!doc} onClick={handleSaveAs} />
+              <RibbonButton icon={Printer} label="Print" large disabled={!doc} onClick={handlePrint} />
               <RibbonButton icon={Layers} label="Combine" large disabled={documents.length < 2} onClick={mergeAllOpenDocuments} />
-              <RibbonButton icon={Download} label="Save As" large disabled={!doc} onClick={() => doc && exportDocument(doc.id)} />
             </RibbonGroup>
             <RibbonGroup title="Export">
               <RibbonButton icon={FileText} label="To Word" large disabled={!doc} onClick={() => doc && exportToWord(doc.id)} />
@@ -639,16 +659,19 @@ export default function Ribbon() {
 
         {activeRibbonTab === 'Edit' && (
           <>
-            <RibbonGroup title="Undo / Redo">
-              <RibbonButton icon={Undo2} label="Undo" large disabled={undoStack.length === 0} onClick={undo} />
-              <RibbonButton icon={Redo2} label="Redo" large disabled={redoStack.length === 0} onClick={redo} />
+            {/* Most-used first, left to right: undo, the editing tools, then
+                text formatting right beside them so it's never scrolled away */}
+            <RibbonGroup title="Undo">
+              <RibbonButton icon={Undo2} label="Undo" disabled={undoStack.length === 0} onClick={undo} />
+              <RibbonButton icon={Redo2} label="Redo" disabled={redoStack.length === 0} onClick={redo} />
             </RibbonGroup>
-            <RibbonGroup title="Text">
-              <RibbonButton icon={Edit3} label="Edit" large active={activeTool === 'edit-text'} onClick={() => setActiveTool('edit-text')} />
-              <RibbonButton icon={Type} label="Type Text" large active={activeTool === 'type-text'} onClick={() => setActiveTool('type-text')} />
-              <RibbonButton icon={FileSignature} label="Signature" large active={activeTool === 'signature'} onClick={() => setActiveTool('signature')} />
+            <RibbonGroup title="Edit">
+              <RibbonButton icon={MousePointer2} label="Select" large active={activeTool === 'select'} onClick={() => setActiveTool('select')} />
+              <RibbonButton icon={Edit3} label="Edit Text" large active={activeTool === 'edit-text'} onClick={() => setActiveTool('edit-text')} />
+              <RibbonButton icon={Type} label="Add Text" large active={activeTool === 'type-text'} onClick={() => setActiveTool('type-text')} />
+              <RibbonButton icon={TextCursorInput} label="Delete Text" large active={activeTool === 'erase-text'} onClick={() => setActiveTool('erase-text')} />
+              <RibbonButton icon={Eraser} label="Erase Area" large active={activeTool === 'erase'} onClick={() => setActiveTool('erase')} />
             </RibbonGroup>
-            {/* right next to the text tools so it's never scrolled out of view */}
             <RibbonGroup title="Format">
               <ColorPicker value={annotationColor} onChange={setAnnotationColor} label="Annotation color" />
               <RibbonButton icon={PaintBucket} label="Fill" active={activeTool === 'fill'} onClick={() => setActiveTool('fill')} />
@@ -660,7 +683,17 @@ export default function Ribbon() {
                     ? activeBoxAnnotation.fontFamily ?? 'Helvetica'
                     : textFontFamily
                 }
+                original={activeLineStyle?.original}
                 onChange={(family) => {
+                  if (!family) {
+                    // back to the PDF's own font
+                    if (activeEditLine) {
+                      setLineStyleOverride(activeEditLine.docId, activeEditLine.page, activeEditLine.lineIndex, {
+                        fontFamily: undefined,
+                      });
+                    }
+                    return;
+                  }
                   setTextFontFamily(family);
                   if (activeEditLine) {
                     setLineStyleOverride(activeEditLine.docId, activeEditLine.page, activeEditLine.lineIndex, {
@@ -745,18 +778,16 @@ export default function Ribbon() {
                 }}
               />
             </RibbonGroup>
-            <RibbonGroup title="Markup">
+            <RibbonGroup title="Insert & Mark Up">
+              <RibbonButton icon={FileSignature} label="Signature" large active={activeTool === 'signature'} onClick={() => setActiveTool('signature')} />
               <RibbonButton icon={Highlighter} label="Highlight" large active={activeTool === 'highlight'} onClick={() => setActiveTool('highlight')} />
-              <RibbonButton icon={StickyNote} label="Sticky Note" large active={activeTool === 'note'} onClick={() => setActiveTool('note')} />
-              <RibbonButton icon={PenLine} label="Ink" large active={activeTool === 'ink'} onClick={() => setActiveTool('ink')} />
               <RibbonButton icon={Check} label="Tick" large active={activeTool === 'stamp-tick'} onClick={() => setActiveTool('stamp-tick')} />
               <RibbonButton icon={Circle} label="Dot" large active={activeTool === 'stamp-dot'} onClick={() => setActiveTool('stamp-dot')} />
+              <RibbonButton icon={StickyNote} label="Sticky Note" large active={activeTool === 'note'} onClick={() => setActiveTool('note')} />
+              <RibbonButton icon={PenLine} label="Ink" large active={activeTool === 'ink'} onClick={() => setActiveTool('ink')} />
               <RibbonButton icon={SquareScissors} label="Snip" large active={activeTool === 'snip'} disabled={!doc} onClick={() => setActiveTool('snip')} />
-              <RibbonButton icon={MousePointer2} label="Select" large active={activeTool === 'select'} onClick={() => setActiveTool('select')} />
             </RibbonGroup>
-            <RibbonGroup title="Edit & Erase">
-              <RibbonButton icon={TextCursorInput} label="Select Text & Delete" large active={activeTool === 'erase-text'} onClick={() => setActiveTool('erase-text')} />
-              <RibbonButton icon={Eraser} label="Erase Area" large active={activeTool === 'erase'} onClick={() => setActiveTool('erase')} />
+            <RibbonGroup title="Page">
               <RibbonButton
                 icon={ShieldCheck}
                 label={pendingRedactions > 0 ? `Apply (${pendingRedactions})` : 'Apply'}
@@ -1116,7 +1147,7 @@ export default function Ribbon() {
               <RibbonButton icon={ChevronDown} label="Dropdown" large active={activeTool === 'form-dropdown'} onClick={() => setActiveTool('form-dropdown')} />
             </RibbonGroup>
             <RibbonGroup title="Finish">
-              <RibbonButton icon={Download} label="Save As" large disabled={!doc} onClick={() => doc && exportDocument(doc.id)} />
+              <RibbonButton icon={Save} label="Save" large disabled={!doc} onClick={() => doc && exportDocument(doc.id)} />
               <RibbonButton
                 icon={ShieldCheck}
                 label="Flatten & Save"
@@ -1221,23 +1252,13 @@ export default function Ribbon() {
             setShowBackstage(false);
           }}
           onOpenFile={() => {
-            fileInputRef.current?.click();
             setShowBackstage(false);
+            handleOpen();
           }}
           onSave={() => doc && exportDocument(doc.id)}
           onSaveAs={() => {
             setShowBackstage(false);
-            if (!doc) return;
-            saveAsToLocation(doc.id).then((result) => {
-              if (result === 'unsupported') {
-                // this browser doesn't support the real folder picker —
-                // fall back to the existing filename-only flow, which
-                // still saves to the browser's normal Downloads location
-                setShowSaveAsModal(true);
-              }
-              // 'saved' — the store shows the confirmation
-              // 'cancelled' — user closed the dialog, do nothing further
-            });
+            handleSaveAs();
           }}
           onPrint={handlePrint}
           onProperties={() => {

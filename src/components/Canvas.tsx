@@ -291,6 +291,7 @@ export default function Canvas() {
       const o = overrides[l.index];
       return {
         family: o?.fontFamily ?? l.fontFamily,
+        css: !o?.fontFamily && l.cssFamily ? `${l.cssFamily}, ${FONT_FAMILY_CSS[l.fontFamily]}` : undefined,
         bold: o?.bold ?? l.bold,
         weight: effectiveLineWeight(l, o),
         italic: o?.italic ?? l.italic,
@@ -308,7 +309,7 @@ export default function Canvas() {
       measure: (l, text) => {
         const st = styleOf(l);
         return pageSize.w
-          ? measureTextWidthPx(text, st.sizePt * scale, FONT_FAMILY_CSS[st.family], st.weight, st.italic) / pageSize.w
+          ? measureTextWidthPx(text, st.sizePt * scale, st.css ?? FONT_FAMILY_CSS[st.family], st.weight, st.italic) / pageSize.w
           : 0;
       },
     };
@@ -1513,7 +1514,12 @@ export default function Canvas() {
               const fontPx = effSize
                 ? effSize * zoom * 1.4
                 : Math.max(8, (line.h * pageSize.h) / 1.3);
-              const fontFamilyCss = FONT_FAMILY_CSS[effFamily];
+              // the line's real typeface when it's installed here, unless the
+              // user picked a different one
+              const fontFamilyCss =
+                !styleOverride?.fontFamily && line.cssFamily
+                  ? `${line.cssFamily}, ${FONT_FAMILY_CSS[effFamily]}`
+                  : FONT_FAMILY_CSS[effFamily];
               const effAlign = styleOverride?.align ?? line.align;
 
               // outside Edit mode: only show something if this line has a
